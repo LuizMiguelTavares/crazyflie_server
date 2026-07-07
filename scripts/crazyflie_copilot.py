@@ -5,7 +5,7 @@ import signal
 
 import rospy
 from geometry_msgs.msg import PoseStamped, Twist
-from std_srvs.srv import Trigger, TriggerResponse
+from std_srvs.srv import SetBool, Trigger, TriggerResponse
 
 from controllers import LevelRateController, ZVelocityController, clamp
 
@@ -94,7 +94,8 @@ class CrazyflieCopilot:
             rate_limit=rospy.get_param("~level_rate_limit", 2.0),
         )
 
-        self.cmd_pub = rospy.Publisher(f"{self.ns}/_cmd_vel", Twist, queue_size=1)
+        self.cmd_pub = rospy.Publisher(f"{self.ns}/_server_cmd_vel", Twist, queue_size=1)
+        self.arm_client = rospy.ServiceProxy(f"{self.ns}/_arm", SetBool)
         self.kill_client = rospy.ServiceProxy(f"{self.ns}/kill", Trigger)
         rospy.Subscriber(f"{self.ns}/cmd_vel", Twist, self._cmd_cb, queue_size=1, tcp_nodelay=True)
         mocap_topic = self._resolve_mocap_pose_topic(cf_id)
@@ -105,7 +106,11 @@ class CrazyflieCopilot:
 
         period = 1.0 / self.control_rate
         self.timer = rospy.Timer(rospy.Duration(period), self._control_cb)
-        rospy.loginfo(f"[cf{self.cf_id}] z velocity mode enabled, mocap topic: {mocap_topic}")
+        rospy.loginfo(
+            f"[cf{self.cf_id}] z-velocity mode ready. Public API: "
+            f"{self.ns}/takeoff, {self.ns}/land, {self.ns}/cmd_vel "
+            f"(angle/rate + linear.z in m/s), {self.ns}/kill. Mocap: {mocap_topic}"
+        )
 
     def _cmd_cb(self, msg):
         if not self.manual_control_enabled:
@@ -170,6 +175,9 @@ class CrazyflieCopilot:
     def _takeoff_srv(self, _):
         if not self.state.has_pose:
             return TriggerResponse(False, "copilot has no position estimate yet")
+        if not self._set_server_arm(True):
+            return TriggerResponse(False, "failed to arm Crazyflie server")
+
         self.mode = self.MODE_TAKEOFF
         self.manual_control_enabled = False
         self.takeoff_start_time = rospy.Time.now()
@@ -246,6 +254,7 @@ class CrazyflieCopilot:
             if self.state.z <= self.land_stop_height:
                 self.mode = self.MODE_IDLE
                 self._publish_stop()
+                self._set_server_arm(False)
                 return
         elif self.mode == self.MODE_HOLD:
             roll_cmd, pitch_cmd = self._xy_hold_commands(dt)
@@ -383,6 +392,18 @@ class CrazyflieCopilot:
             dt=0.0,
         )
         self.cmd_pub.publish(msg)
+
+    def _set_server_arm(self, armed):
+        try:
+            response = self.arm_client(bool(armed))
+        except rospy.ServiceException as e:
+            rospy.logerr(f"[cf{self.cf_id}] arm service call failed: {e}")
+            return False
+
+        if not response.success:
+            rospy.logerr(f"[cf{self.cf_id}] arm service rejected request: {response.message}")
+            return False
+        return True
 
     def _mocap_is_fresh(self, now):
         if self.mocap_timeout <= 0.0:

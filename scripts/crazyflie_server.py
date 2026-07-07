@@ -49,9 +49,9 @@ class CrazyflieServer:
         self.stabilizer_controller  = rospy.get_param("~stabilizer_controller", 1) # 1 = PID, 2 = Mellinger, 3 = INDI, 4 = Brescianini
         self.stabilizer_estimator   = rospy.get_param("~stabilizer_estimator", 2)  # 1 = Complementary filter, 2 = EKF, 3 = unscented Kalman filter
         self.use_z_velocity         = rospy.get_param("~use_z_velocity", False)
-        default_command_topic       = "_cmd_vel" if self.use_z_velocity else "cmd_vel"
+        default_command_topic       = "_server_cmd_vel" if self.use_z_velocity else "cmd_vel"
         self.command_topic          = rospy.get_param("~command_topic", default_command_topic)
-        self.auto_arm               = rospy.get_param("~auto_arm", self.use_z_velocity)
+        self.arm_service_name       = "_arm" if self.use_z_velocity else "arm"
         self.armed                  = False
         self.killed                 = False
                 
@@ -75,8 +75,10 @@ class CrazyflieServer:
         def topic(name): return f"{self.ns}/{name}"
 
         rospy.Subscriber(topic(self.command_topic), Twist, self._twist_cb)
-        rospy.loginfo(f"[cf{self.cf_id}] listening for commands on {topic(self.command_topic)}")
-        self.arm_srv = rospy.Service(topic("arm"), SetBool, self._arm_srv)
+        self.arm_srv = rospy.Service(topic(self.arm_service_name), SetBool, self._arm_srv)
+        if not self.use_z_velocity:
+            rospy.loginfo(f"[cf{self.cf_id}] listening for commands on {topic(self.command_topic)}")
+            rospy.loginfo(f"[cf{self.cf_id}] arm service available on {topic(self.arm_service_name)}")
         self.kill_srv = rospy.Service(topic("kill"), Trigger, self._kill_srv)
         self.reset_kill_srv = rospy.Service(topic("reset_kill"), Trigger, self._reset_kill_srv)
 
@@ -119,10 +121,7 @@ class CrazyflieServer:
         except Exception as e:
             rospy.logwarn(f"[cf{self.cf_id}] param set failed: {e}")
 
-        if self.auto_arm:
-            self._set_armed(True, "startup")
-        else:
-            rospy.loginfo(f"[cf{self.cf_id}] waiting for {self.ns}/arm before accepting commands")
+        rospy.loginfo(f"[cf{self.cf_id}] waiting for {self.ns}/{self.arm_service_name} before accepting commands")
         
         # configure logs
         self._setup_logs()
@@ -356,7 +355,9 @@ class CrazyflieServer:
             self._cf.commander.send_setpoint(0, 0, 0, 0)
         except Exception as e:
             return TriggerResponse(False, f"[cf{self.cf_id}] reset_kill failed: {e}")
-        rospy.logwarn(f"[cf{self.cf_id}] kill reset; call /cf{self.cf_id}/arm before commands")
+        rospy.logwarn(
+            f"[cf{self.cf_id}] kill reset; call /cf{self.cf_id}/{self.arm_service_name} before commands"
+        )
         return TriggerResponse(True, f"[cf{self.cf_id}] kill reset")
 
     def kill(self, reason="kill"):
