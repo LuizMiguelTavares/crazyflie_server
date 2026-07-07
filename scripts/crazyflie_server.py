@@ -299,7 +299,6 @@ class CrazyflieServer:
             self._send_emergency_stop(repeats=1)
             return
         if not self.armed:
-            rospy.logwarn_throttle(1.0, f"[cf{self.cf_id}] ignoring command: not armed")
             self._cf.commander.send_setpoint(0, 0, 0, 0)
             return
 

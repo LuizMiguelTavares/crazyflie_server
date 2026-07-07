@@ -54,11 +54,12 @@ class CrazyflieCopilot:
         self.use_body_rate = rospy.get_param("~use_body_rate", True)
         self.control_rate = rospy.get_param("~copilot_control_rate", 50.0)
         self.cmd_timeout = rospy.get_param("~copilot_cmd_timeout", 0.3)
-        self.mocap_timeout = rospy.get_param("~mocap_timeout", 0.2)
-        self.mocap_kill_timeout = rospy.get_param("~mocap_kill_timeout", 0.75)
+        self.mocap_timeout = rospy.get_param("~mocap_timeout", 1.0)
+        self.mocap_kill_timeout = rospy.get_param("~mocap_kill_timeout", 3.0)
         self.mocap_kill_triggered = False
         self.max_z_velocity_up = abs(rospy.get_param("~max_z_velocity_up", 0.5))
         self.max_z_velocity_down = abs(rospy.get_param("~max_z_velocity_down", 0.4))
+        self.max_angle = math.radians(abs(rospy.get_param("~max_angle_deg", 20.0)))
 
         self.takeoff_height = rospy.get_param("~takeoff_height", 0.5)
         self.takeoff_vz = rospy.get_param("~takeoff_vz", 0.35)
@@ -67,7 +68,9 @@ class CrazyflieCopilot:
         self.takeoff_settle_time = rospy.get_param("~takeoff_settle_time", 1.0)
         self.xy_hold_kp = rospy.get_param("~xy_hold_kp", 1.5)
         self.xy_hold_kd = rospy.get_param("~xy_hold_kd", 1.0)
-        self.xy_hold_angle_limit = rospy.get_param("~xy_hold_angle_limit", 0.25)
+        self.xy_hold_angle_limit = math.radians(
+            abs(rospy.get_param("~max_angle_deg_copilot", 15.0))
+        )
         self.land_vz = rospy.get_param("~land_vz", -0.25)
         self.land_stop_height = rospy.get_param("~land_stop_height", 0.08)
 
@@ -251,6 +254,7 @@ class CrazyflieCopilot:
         elif self.mode == self.MODE_CMD:
             roll_cmd = self.last_cmd.angular.x
             pitch_cmd = self.last_cmd.angular.y
+            roll_cmd, pitch_cmd = self._limit_manual_angles(roll_cmd, pitch_cmd)
             vz_ref = self.last_cmd.linear.z
             yawrate_ref = self.last_cmd.angular.z
         else:
@@ -320,7 +324,27 @@ class CrazyflieCopilot:
         )
 
     def _limit_z_velocity(self, vz_ref):
+        if vz_ref > self.max_z_velocity_up or vz_ref < -self.max_z_velocity_down:
+            rospy.logwarn_throttle(
+                1.0,
+                f"[cf{self.cf_id}] z velocity setpoint {vz_ref:.2f} m/s exceeds "
+                f"limits [-{self.max_z_velocity_down:.2f}, {self.max_z_velocity_up:.2f}] m/s",
+            )
         return clamp(vz_ref, -self.max_z_velocity_down, self.max_z_velocity_up)
+
+    def _limit_manual_angles(self, roll_cmd, pitch_cmd):
+        if self.use_body_rate:
+            return roll_cmd, pitch_cmd
+        if abs(roll_cmd) > self.max_angle or abs(pitch_cmd) > self.max_angle:
+            rospy.logwarn_throttle(
+                1.0,
+                f"[cf{self.cf_id}] angle setpoint exceeds {math.degrees(self.max_angle):.1f} deg: "
+                f"roll={math.degrees(roll_cmd):.1f} deg, pitch={math.degrees(pitch_cmd):.1f} deg",
+            )
+        return (
+            clamp(roll_cmd, -self.max_angle, self.max_angle),
+            clamp(pitch_cmd, -self.max_angle, self.max_angle),
+        )
 
     def _takeoff_is_settled(self, now, ramp_done):
         if not ramp_done:
@@ -349,6 +373,17 @@ class CrazyflieCopilot:
     def _publish_stop(self):
         self.cmd_pub.publish(Twist())
 
+    def _publish_neutral_hover(self):
+        msg = Twist()
+        msg.linear.z = self.z_controller.update(
+            vz_ref=0.0,
+            vz=0.0,
+            roll=0.0,
+            pitch=0.0,
+            dt=0.0,
+        )
+        self.cmd_pub.publish(msg)
+
     def _mocap_is_fresh(self, now):
         if self.mocap_timeout <= 0.0:
             return True
@@ -362,14 +397,13 @@ class CrazyflieCopilot:
         return (now - self.state.last_mocap_rx_time).to_sec()
 
     def _handle_mocap_timeout(self, now):
-        rospy.logerr_throttle(
-            1.0,
-            f"[cf{self.cf_id}] mocap timeout; stopping copilot commands",
+        rospy.logwarn_throttle(
+            5.0,
+            f"[cf{self.cf_id}] mocap timeout; sending neutral hover command",
         )
-        self.mode = self.MODE_IDLE
         self.z_controller.reset()
         self.level_rate_controller.reset()
-        self._publish_stop()
+        self._publish_neutral_hover()
 
         if self.mocap_kill_timeout <= 0.0 or self.mocap_kill_triggered:
             return

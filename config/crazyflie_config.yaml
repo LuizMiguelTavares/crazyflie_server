@@ -16,10 +16,11 @@ gyro_LOG: false # Log gyro data
 # Copilot parameters used only when use_z_velocity is true
 copilot_control_rate: 50.0
 copilot_cmd_timeout: 0.3
-mocap_timeout: 0.2
-mocap_kill_timeout: 0.75
+mocap_timeout: 1.0
+mocap_kill_timeout: 2.0
 max_z_velocity_up: 0.5
 max_z_velocity_down: 0.4
+max_angle_deg: 15.0 # only for manual angle mode
 # mocap_pose_topic: "/vrpn_client_node/cf{id}/pose"
 # For NatNet:
 mocap_pose_topic: "/natnet_ros/cf{id}/pose"
@@ -41,13 +42,13 @@ level_rate_limit: 2.0 # rad/s
 level_roll_rate_kp: 6.0
 level_pitch_rate_kp: 6.0
 
-takeoff_height: 1
+takeoff_height: 0.75
 takeoff_vz: 0.35
 takeoff_z_kp: 1.0
 takeoff_settle_error: 0.03
 takeoff_settle_time: 1.0
 xy_hold_kp: 3.0
 xy_hold_kd: 1.0
-xy_hold_angle_limit: 0.25 # rad
+max_angle_deg_copilot: 20.0
 land_vz: -0.4
 land_stop_height: 0.08
