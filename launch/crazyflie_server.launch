@@ -2,12 +2,14 @@
     <arg name="ids" default="" /> 
     <arg name="use_z_velocity" default="" />
     <arg name="use_high_level" default="false" />
+    <arg name="manual_z_velocity" default="false" />
     
     <node pkg="crazyflie_server" type="crazyflie_server.py" name="crazyflie_server_node" output="screen">
         <rosparam file="$(find crazyflie_server)/config/crazyflie_config.yaml" command="load" />
         <param if="$(eval arg('ids') != '')" name="ids" value="$(arg ids)" />
         <param if="$(eval arg('use_z_velocity') != '')" name="use_z_velocity" value="$(arg use_z_velocity)" />
         <param name="use_high_level" value="$(arg use_high_level)" />
+        <param name="manual_z_velocity" value="$(arg manual_z_velocity)" />
     </node>
 
     <node unless="$(arg use_high_level)" pkg="crazyflie_server" type="crazyflie_copilot.py" name="crazyflie_copilot_node" output="screen">

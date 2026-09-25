@@ -51,6 +51,10 @@ class CrazyflieServer:
         self.stabilizer_estimator   = rospy.get_param("~stabilizer_estimator", 2)  # 1 = Complementary filter, 2 = EKF, 3 = unscented Kalman filter
         self.use_z_velocity         = rospy.get_param("~use_z_velocity", False)
         self.use_high_level = rospy.get_param("~use_high_level", False)
+        # Separate from the legacy mocap/copilot use_z_velocity option.
+        self.manual_z_velocity = rospy.get_param("~manual_z_velocity", False)
+        if self.manual_z_velocity and not self.use_high_level:
+            raise ValueError("manual_z_velocity requires use_high_level")
         self._hl_lock = threading.RLock()
         self._hl_timer = None
         self._hl_generation = 0
@@ -70,7 +74,7 @@ class CrazyflieServer:
                     or not 0 <= self.hl_land_height < self.hl_takeoff_height
                     or min(self.hl_takeoff_duration, self.hl_land_duration) <= 0):
                 raise ValueError("Invalid HLC heights or durations")
-        default_command_topic       = "_server_cmd_vel" if self.use_z_velocity else "cmd_vel"
+        default_command_topic       = "_server_cmd_vel" if self.use_z_velocity and not self.use_high_level else "cmd_vel"
         self.command_topic          = rospy.get_param("~command_topic", default_command_topic)
         self.arm_service_name       = "_arm" if self.use_z_velocity else "arm"
         self.armed                  = False
@@ -97,6 +101,9 @@ class CrazyflieServer:
         if self.use_high_level:
             self.takeoff_srv = rospy.Service(topic("takeoff"), Trigger, self._hl_takeoff_srv)
             self.land_srv = rospy.Service(topic("land"), Trigger, self._hl_land_srv)
+            if self.manual_z_velocity:
+                self.manual_srv = rospy.Service(topic("manual"), Trigger, self._hl_manual_srv)
+                rospy.Subscriber(topic(self.command_topic), Twist, self._hl_manual_cb, queue_size=1)
         else:
             rospy.Subscriber(topic(self.command_topic), Twist, self._twist_cb)
             self.arm_srv = rospy.Service(topic(self.arm_service_name), SetBool, self._arm_srv)
@@ -140,6 +147,9 @@ class CrazyflieServer:
             try:
                 self._cf.param.set_value("stabilizer.controller", 1)
                 self._cf.param.set_value("stabilizer.estimator", 2)
+                if self.manual_z_velocity:
+                    for name, value in self._manual_flightmode().items():
+                        self._cf.param.set_value("flightmode." + name, value)
                 self._cf.high_level_commander.stop()
                 self._cf.commander.send_notify_setpoint_stop()
                 self._hl_ready = True
@@ -219,14 +229,61 @@ class CrazyflieServer:
         self.hl_state = "HOLD"
         rospy.loginfo(f"[cf{self.cf_id}] HLC HOLD (planned takeoff duration elapsed)")
 
+    def _manual_flightmode(self):
+        return {"althold": 1, "poshold": 0, "posSet": 0,
+                "stabModeRoll": 0 if self.use_body_rate else 1,
+                "stabModePitch": 0 if self.use_body_rate else 1,
+                "stabModeYaw": 0}
+
+    def _hl_manual_srv(self, _):
+        with self._hl_lock:
+            if (not self.manual_z_velocity or not self._hl_ready or self.killed
+                    or self.hl_state not in ("HOLD", "MANUAL")):
+                return TriggerResponse(False, "MANUAL requires HLC HOLD and manual_z_velocity")
+            # set_value is asynchronous: require the firmware's parameter replies.
+            actual = self._cf.param.values.get("flightmode", {})
+            if any(int(actual.get(k, -1)) != v for k, v in self._manual_flightmode().items()):
+                return TriggerResponse(False, "Manual flightmode parameters not confirmed")
+            if self.hl_state == "MANUAL":
+                return TriggerResponse(True, "MANUAL already active")
+            self._hl_cancel_timer()
+            self.hl_state = "MANUAL"
+            # First legacy packet takes priority over HLC. No zero-thrust unlock
+            # is needed in althold; 32767 requests exactly zero vertical velocity.
+            self._cf.commander.send_setpoint(0, 0, 0, 32767)
+            return TriggerResponse(True, "MANUAL: attitude and onboard vertical velocity")
+
+    def _hl_manual_cb(self, msg):
+        generation = self._hl_generation
+        with self._hl_lock:
+            if (generation != self._hl_generation or not self._hl_ready
+                    or self.killed or self.hl_state != "MANUAL"):
+                return
+            values = (msg.angular.x, msg.angular.y, msg.angular.z, msg.linear.z)
+            if not all(math.isfinite(v) for v in values):
+                rospy.logwarn_throttle(1.0, "Ignoring non-finite manual command")
+                return
+            vz = max(-1.0, min(1.0, msg.linear.z))
+            # Firmware 2026.08 crtp_commander_rpyt.c:
+            # velocity.z = (rawThrust - 32767) / 32767 (raw uint16).
+            vertical = int(round(32767 * (1.0 + vz)))
+            # Preserve the validated Twist attitude units and signs.
+            self._cf.commander.send_setpoint(
+                msg.angular.x * 57.2958, msg.angular.y * 57.2958,
+                -msg.angular.z * 57.2958, vertical)
+
     def _hl_land_srv(self, _):
         with self._hl_lock:
-            if not self._hl_ready or self.killed or self.hl_state != "HOLD":
-                return TriggerResponse(False, "HLC land requires HOLD")
+            if not self._hl_ready or self.killed or self.hl_state not in ("HOLD", "MANUAL"):
+                return TriggerResponse(False, "HLC land requires HOLD or MANUAL")
+            # Block all manual traffic before releasing authority, including
+            # callbacks already waiting on this lock. Failed land stays blocked.
+            self.hl_state = "LAND"
+            self._hl_cancel_timer()
             try:
+                self._cf.commander.send_notify_setpoint_stop()
                 self._cf.high_level_commander.land(
                     self.hl_land_height, self.hl_land_duration, yaw=None)
-                self.hl_state = "LAND"
                 # Allow the onboard trajectory to finish before disarming.
                 self._hl_schedule(self.hl_land_duration + 1.0, self._hl_finish_land)
             except Exception as e:
@@ -246,6 +303,8 @@ class CrazyflieServer:
     def _init_cf(self, _):
         # set params
         try:
+            # Restore direct thrust if a previous HLC/manual session used althold.
+            self._cf.param.set_value("flightmode.althold", 0)
             self._cf.param.set_value("stabilizer.controller", self.stabilizer_controller)
             self._cf.param.set_value("stabilizer.estimator",  self.stabilizer_estimator)
             if self.use_body_rate:

@@ -54,7 +54,7 @@ land_vz: -0.4
 land_stop_height: 0.08
 
 # Opt in with roslaunch ... use_high_level:=true. Uses PID (1) + EKF (2),
-# ignores use_z_velocity/use_body_rate, and does not start the copilot.
+# does not start the copilot. use_body_rate still selects manual attitude mode.
 # Absolute heights in the onboard estimator frame; start on a level floor.
 hl_takeoff_height: 0.5
 hl_takeoff_duration: 3.0
@@ -63,3 +63,8 @@ hl_land_duration: 3.0
 # HLC retains the takeoff endpoint until /cf{id}/land is called.
 # Phase timers use planned durations, not telemetry feedback. Disarm is sent
 # one second after landing duration; no command timeout or automatic landing.
+
+# HLC HOLD -> Commander using onboard vertical velocity (no external copilot).
+# Opt in with manual_z_velocity:=true; cmd_vel angular fields remain rad/rad/s,
+# linear.z is m/s, clamped to [-1, 1]. The legacy thrust path is unchanged.
+manual_z_velocity: false
