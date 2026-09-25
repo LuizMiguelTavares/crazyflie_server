@@ -4,6 +4,7 @@ import time
 import sys
 import signal
 import math
+import threading
 
 import rospy
 from geometry_msgs.msg import Twist, Vector3Stamped, PoseStamped
@@ -49,6 +50,26 @@ class CrazyflieServer:
         self.stabilizer_controller  = rospy.get_param("~stabilizer_controller", 1) # 1 = PID, 2 = Mellinger, 3 = INDI, 4 = Brescianini
         self.stabilizer_estimator   = rospy.get_param("~stabilizer_estimator", 2)  # 1 = Complementary filter, 2 = EKF, 3 = unscented Kalman filter
         self.use_z_velocity         = rospy.get_param("~use_z_velocity", False)
+        self.use_high_level = rospy.get_param("~use_high_level", False)
+        self._hl_lock = threading.RLock()
+        self._hl_timer = None
+        self._hl_generation = 0
+        self._hl_ready = False
+        self.hl_state = "IDLE"
+        if self.use_high_level:
+            # Onboard PID + EKF for the first Flow Deck test.
+            self.stabilizer_controller = 1
+            self.stabilizer_estimator = 2
+            self.hl_takeoff_height = float(rospy.get_param("~hl_takeoff_height", 0.5))
+            self.hl_takeoff_duration = float(rospy.get_param("~hl_takeoff_duration", 3.0))
+            self.hl_land_height = float(rospy.get_param("~hl_land_height", 0.0))
+            self.hl_land_duration = float(rospy.get_param("~hl_land_duration", 3.0))
+            values = (self.hl_takeoff_height, self.hl_takeoff_duration,
+                      self.hl_land_height, self.hl_land_duration)
+            if (not all(math.isfinite(v) for v in values)
+                    or not 0 <= self.hl_land_height < self.hl_takeoff_height
+                    or min(self.hl_takeoff_duration, self.hl_land_duration) <= 0):
+                raise ValueError("Invalid HLC heights or durations")
         default_command_topic       = "_server_cmd_vel" if self.use_z_velocity else "cmd_vel"
         self.command_topic          = rospy.get_param("~command_topic", default_command_topic)
         self.arm_service_name       = "_arm" if self.use_z_velocity else "arm"
@@ -65,18 +86,21 @@ class CrazyflieServer:
         self._cf.connection_failed.add_callback(self._conn_failed)
         self._cf.connection_lost  .add_callback(self._conn_lost)
 
-        uri = uri_helper.uri_from_env(default=id_to_uri(cf_id))
-        self._cf.open_link(uri)
+        if self.use_high_level:
+            self._cf.fully_connected.add_callback(self._init_hl)
 
-        # unlock startup thrust protection
-        self._cf.commander.send_setpoint(0, 0, 0, 0)
+        uri = uri_helper.uri_from_env(default=id_to_uri(cf_id))
 
         # ---- ROS pubs/subs ----
         def topic(name): return f"{self.ns}/{name}"
 
-        rospy.Subscriber(topic(self.command_topic), Twist, self._twist_cb)
-        self.arm_srv = rospy.Service(topic(self.arm_service_name), SetBool, self._arm_srv)
-        if not self.use_z_velocity:
+        if self.use_high_level:
+            self.takeoff_srv = rospy.Service(topic("takeoff"), Trigger, self._hl_takeoff_srv)
+            self.land_srv = rospy.Service(topic("land"), Trigger, self._hl_land_srv)
+        else:
+            rospy.Subscriber(topic(self.command_topic), Twist, self._twist_cb)
+            self.arm_srv = rospy.Service(topic(self.arm_service_name), SetBool, self._arm_srv)
+        if not self.use_z_velocity and not self.use_high_level:
             rospy.loginfo(f"[cf{self.cf_id}] listening for commands on {topic(self.command_topic)}")
             rospy.loginfo(f"[cf{self.cf_id}] arm service available on {topic(self.arm_service_name)}")
         self.kill_srv = rospy.Service(topic("kill"), Trigger, self._kill_srv)
@@ -99,11 +123,125 @@ class CrazyflieServer:
 
         # flags to print “log started” once
         self._flags = {}
+        self._cf.open_link(uri)
+        # Unlock startup thrust protection only for the legacy command flow.
+        if not self.use_high_level:
+            self._cf.commander.send_setpoint(0, 0, 0, 0)
 
     # ───── connection callbacks ────────────────────────────────────────────────
     def _connected(self, uri):
         rospy.loginfo(f"[cf{self.cf_id}] connected on {uri}")
-        rospy.Timer(rospy.Duration(2.0), self._init_cf, oneshot=True)
+        if not self.use_high_level:
+            rospy.Timer(rospy.Duration(2.0), self._init_cf, oneshot=True)
+
+    def _init_hl(self, uri):
+        # fully_connected: all parameter values have been downloaded.
+        with self._hl_lock:
+            try:
+                self._cf.param.set_value("stabilizer.controller", 1)
+                self._cf.param.set_value("stabilizer.estimator", 2)
+                self._cf.high_level_commander.stop()
+                self._cf.commander.send_notify_setpoint_stop()
+                self._hl_ready = True
+                rospy.loginfo(f"[cf{self.cf_id}] HLC IDLE; use {self.ns}/takeoff and {self.ns}/land")
+            except Exception as e:
+                rospy.logerr(f"[cf{self.cf_id}] HLC initialization failed: {e}")
+        # Existing telemetry only; no logs are used by this flight flow.
+        self._setup_logs()
+
+    def _hl_cancel_timer(self):
+        self._hl_generation += 1
+        if self._hl_timer is not None:
+            self._hl_timer.shutdown()
+            self._hl_timer = None
+
+    def _hl_schedule(self, duration, callback):
+        self._hl_cancel_timer()
+        generation = self._hl_generation
+
+        def complete(_):
+            with self._hl_lock:
+                if generation != self._hl_generation or self.killed or not self._hl_ready:
+                    return
+                try:
+                    callback()
+                except Exception as e:
+                    rospy.logerr(f"[cf{self.cf_id}] HLC {self.hl_state} failed: {e}")
+
+        self._hl_timer = rospy.Timer(rospy.Duration(duration), complete, oneshot=True)
+
+    def _hl_takeoff_srv(self, _):
+        with self._hl_lock:
+            if not self._hl_ready or self.killed or self.hl_state != "IDLE":
+                return TriggerResponse(False, "HLC must be ready, IDLE and not killed")
+            try:
+                params = self._cf.param.values
+                deck = params.get("deck", {})
+                if not any(int(deck.get(name, 0)) for name in ("bcFlow", "bcFlow2")):
+                    return TriggerResponse(False, "Flow Deck not detected")
+                if (int(params["stabilizer"]["estimator"]) != 2
+                        or int(params["stabilizer"]["controller"]) != 1
+                        or int(params["motion"]["disable"]) != 0):
+                    return TriggerResponse(False, "HLC requires EKF, PID and enabled optical flow")
+                self._cf.param.set_value("kalman.resetEstimation", "1")
+                self.hl_state = "TAKEOFF"
+                self._hl_schedule(0.1, self._hl_finish_estimator_reset)
+                rospy.loginfo(f"[cf{self.cf_id}] HLC resetting Kalman before takeoff")
+            except Exception as e:
+                return TriggerResponse(False, f"HLC takeoff failed: {e}")
+            return TriggerResponse(True, f"HLC takeoff to {self.hl_takeoff_height:.2f} m scheduled")
+
+    def _hl_finish_estimator_reset(self):
+        self._cf.param.set_value("kalman.resetEstimation", "0")
+        # Fixed settling interval for this test; not a convergence measurement.
+        self._hl_schedule(2.0, self._hl_arm_for_takeoff)
+        rospy.loginfo(f"[cf{self.cf_id}] HLC waiting 2 s after Kalman reset")
+
+    def _hl_arm_for_takeoff(self):
+        ok, message = self._set_armed(True, "HLC takeoff")
+        if not ok:
+            self.hl_state = "IDLE"
+            rospy.logerr(f"[cf{self.cf_id}] HLC takeoff cancelled: {message}")
+            return
+        # Preserve the existing delay between the arming request and takeoff.
+        self._hl_schedule(1.0, self._hl_start_takeoff)
+
+    def _hl_start_takeoff(self):
+        self._cf.commander.send_notify_setpoint_stop()
+        self._cf.high_level_commander.takeoff(
+            self.hl_takeoff_height, self.hl_takeoff_duration, yaw=None)
+        self._hl_schedule(self.hl_takeoff_duration, self._hl_hold)
+        rospy.loginfo(f"[cf{self.cf_id}] HLC TAKEOFF")
+
+    def _hl_hold(self):
+        # planner.c stays FLYING; pptraj.c:piecewise_eval retains the endpoint.
+        # Only label the phase: do not send a new setpoint or go_to here.
+        self.hl_state = "HOLD"
+        rospy.loginfo(f"[cf{self.cf_id}] HLC HOLD (planned takeoff duration elapsed)")
+
+    def _hl_land_srv(self, _):
+        with self._hl_lock:
+            if not self._hl_ready or self.killed or self.hl_state != "HOLD":
+                return TriggerResponse(False, "HLC land requires HOLD")
+            try:
+                self._cf.high_level_commander.land(
+                    self.hl_land_height, self.hl_land_duration, yaw=None)
+                self.hl_state = "LAND"
+                # Allow the onboard trajectory to finish before disarming.
+                self._hl_schedule(self.hl_land_duration + 1.0, self._hl_finish_land)
+            except Exception as e:
+                return TriggerResponse(False, f"HLC land failed: {e}")
+            rospy.loginfo(f"[cf{self.cf_id}] HLC LAND")
+            return TriggerResponse(True, "HLC landing")
+
+    def _hl_finish_land(self):
+        self._cf.high_level_commander.stop()
+        # Keep HLC authority: idle setpoints continue onboard after landing.
+        self._cf.platform.send_arming_request(False)
+        self.armed = False
+        self.hl_state = "IDLE"
+        rospy.loginfo(f"[cf{self.cf_id}] HLC IDLE, disarm sent")
+
 
     def _init_cf(self, _):
         # set params
@@ -128,7 +266,12 @@ class CrazyflieServer:
 
     def _conn_failed(self, uri, msg): rospy.logerr(f"[cf{self.cf_id}] connection failed: {msg}")
     def _conn_lost(self, uri, msg):   rospy.logerr(f"[cf{self.cf_id}] connection lost: {msg}")
-    def _disconnected(self, uri):     rospy.loginfo(f"[cf{self.cf_id}] disconnected")
+    def _disconnected(self, uri):
+        if self.use_high_level:
+            with self._hl_lock:
+                self._hl_ready = False
+                self._hl_cancel_timer()
+        rospy.loginfo(f"[cf{self.cf_id}] disconnected")
 
     # ---- logs ----
     def _setup_logs(self):
@@ -349,6 +492,16 @@ class CrazyflieServer:
         return TriggerResponse(True, f"[cf{self.cf_id}] kill active")
 
     def _reset_kill_srv(self, _):
+        if self.use_high_level:
+            with self._hl_lock:
+                try:
+                    self._hl_cancel_timer()
+                    self._hl_finish_land()
+                    self._cf.commander.send_notify_setpoint_stop()
+                    self.killed = False
+                except Exception as e:
+                    return TriggerResponse(False, f"HLC reset_kill failed: {e}")
+                return TriggerResponse(True, "kill reset; HLC IDLE, call takeoff")
         self.killed = False
         self.armed = False
         try:
@@ -361,10 +514,13 @@ class CrazyflieServer:
         return TriggerResponse(True, f"[cf{self.cf_id}] kill reset")
 
     def kill(self, reason="kill"):
-        self.killed = True
-        self.armed = False
-        rospy.logerr(f"[cf{self.cf_id}] KILL triggered by {reason}")
-        self._send_emergency_stop(repeats=5)
+        with self._hl_lock:
+            if self.use_high_level:
+                self._hl_cancel_timer()
+            self.killed = True
+            self.armed = False
+            rospy.logerr(f"[cf{self.cf_id}] KILL triggered by {reason}")
+            self._send_emergency_stop(repeats=5)
 
     def _send_emergency_stop(self, repeats=3):
         for _ in range(repeats):
@@ -385,6 +541,10 @@ class CrazyflieServer:
 
     # ---- cleanup ----
     def close(self):
+        if self.use_high_level:
+            with self._hl_lock:
+                self._hl_ready = False
+                self._hl_cancel_timer()
         try:
             self._send_emergency_stop(repeats=2)
             self._cf.close_link()

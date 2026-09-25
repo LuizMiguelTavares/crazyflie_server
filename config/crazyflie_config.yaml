@@ -2,7 +2,7 @@ stabilizer_controller: 1 # 1 = PID, 2 = Mellinger, 3 = INDI, 4 = Brescianini
 stabilizer_estimator: 3  # 1 = Complementary filter, 2 = EKF, 3 = unscented Kalman filter
 
 use_body_rate: false # Send body rate reference instead of angle reference
-use_z_velocity: true # If true, cmd_vel linear.z is z velocity
+use_z_velocity: false # If true, cmd_vel linear.z is z velocity
 
 ids: [7] # Number of the Crazyflies to connect to (1-9)
 
@@ -52,3 +52,14 @@ xy_hold_kd: 1.0
 max_angle_deg_copilot: 20.0
 land_vz: -0.4
 land_stop_height: 0.08
+
+# Opt in with roslaunch ... use_high_level:=true. Uses PID (1) + EKF (2),
+# ignores use_z_velocity/use_body_rate, and does not start the copilot.
+# Absolute heights in the onboard estimator frame; start on a level floor.
+hl_takeoff_height: 0.5
+hl_takeoff_duration: 3.0
+hl_land_height: 0.0
+hl_land_duration: 3.0
+# HLC retains the takeoff endpoint until /cf{id}/land is called.
+# Phase timers use planned durations, not telemetry feedback. Disarm is sent
+# one second after landing duration; no command timeout or automatic landing.
