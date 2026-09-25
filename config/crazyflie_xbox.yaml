@@ -1,0 +1,22 @@
+# Linux joy mapping for an Xbox controller; adjust indices/signs for your driver.
+deadzone: 0.1
+max_roll_deg: 10.0
+max_pitch_deg: 10.0
+max_yaw_rate_deg_s: 30.0
+max_vz_m_s: 1.0
+publish_rate: 50.0
+axes:
+  roll: {index: 3, sign: -1}   # right stick horizontal
+  pitch: {index: 4, sign: 1}   # right stick vertical
+  yaw: {index: 0, sign: 1}     # left stick horizontal
+  vz: {index: 1, sign: 1}      # left stick vertical
+buttons:
+  manual: 0 # A
+  land: 1   # B
+  kill: 2   # X
+joy_topic: /joy
+# Relative names resolve in the cf{id} namespace set by the Xbox launch.
+command_topic: cmd_vel
+manual_service: manual
+land_service: land
+kill_service: kill

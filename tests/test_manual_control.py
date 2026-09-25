@@ -30,6 +30,7 @@ def load_class(filename, name, extra=None):
 
 
 Server, SERVER_ENV = load_class('crazyflie_server.py', 'CrazyflieServer')
+Xbox, XBOX_ENV = load_class('crazyflie_xbox.py', 'CrazyflieXbox')
 
 
 class ServerTests(unittest.TestCase):
@@ -132,6 +133,61 @@ class ServerTests(unittest.TestCase):
         self.s._hl_land_srv(None)
         old_callback(None)
         self.assertEqual(self.s.hl_state, 'LAND')
+
+
+class XboxTests(unittest.TestCase):
+    def setUp(self):
+        self.x = Xbox.__new__(Xbox)
+        self.x.lock = threading.RLock()
+        self.x.manual = False
+        self.x.generation = 0
+        self.x.previous_buttons = set()
+        self.x.command = twist()
+        self.x.deadzone = .1
+        self.x.axes = {n: {'index': i, 'sign': 1} for i, n in enumerate(('roll', 'pitch', 'yaw', 'vz'))}
+        self.x.buttons = {'manual': 0, 'land': 1, 'kill': 2}
+        self.x.limits = dict(roll=math.radians(10), pitch=math.radians(10), yaw=math.radians(30), vz=1)
+        self.x.publisher = Mock()
+        self.x.services = {n: Mock(return_value=response(True, 'ok')) for n in self.x.buttons}
+
+    def test_no_publish_until_successful_manual(self):
+        self.x.publish(None)
+        self.x.publisher.publish.assert_not_called()
+        self.x.request('manual', 0)
+        self.x.publish(None)
+        self.x.publisher.publish.assert_called_once()
+
+    def test_late_manual_reply_does_not_reenable(self):
+        def late_reply():
+            self.x.generation += 1  # B/X arrived while the A service was running
+            self.x.manual = False
+            return response(True, 'ok')
+        self.x.services['manual'].side_effect = late_reply
+        self.x.request('manual', 0)
+        self.assertFalse(self.x.manual)
+
+    def test_edges_priority_deadzone_and_limits(self):
+        # Run button workers synchronously to make the test deterministic.
+        fake_thread = Mock()
+        fake_thread.Thread.side_effect = lambda target, args, daemon: NS(start=lambda: target(*args))
+        original = XBOX_ENV['threading']
+        XBOX_ENV['threading'] = fake_thread
+        try:
+            msg = NS(axes=[.05, 1, -1, 1], buttons=[1, 0, 0])
+            self.x.on_joy(msg)
+            self.x.on_joy(msg)
+            self.x.services['manual'].assert_called_once()
+            self.assertEqual(self.x.command.angular.x, 0)
+            self.assertAlmostEqual(self.x.command.angular.y, math.radians(10))
+            self.assertAlmostEqual(self.x.command.angular.z, -math.radians(30))
+            self.assertEqual(self.x.command.linear.z, 1)
+            self.x.on_joy(NS(axes=msg.axes, buttons=[0, 0, 0]))
+            self.x.on_joy(NS(axes=msg.axes, buttons=[1, 1, 1]))
+            self.x.services['kill'].assert_called_once()
+            self.x.services['land'].assert_not_called()
+            self.assertFalse(self.x.manual)
+        finally:
+            XBOX_ENV['threading'] = original
 
 
 if __name__ == '__main__':

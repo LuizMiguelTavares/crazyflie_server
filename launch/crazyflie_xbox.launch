@@ -1,0 +1,16 @@
+<launch>
+    <arg name="id" default="7" />
+    <arg name="device" default="/dev/input/js0" />
+    <arg name="config" default="$(find crazyflie_server)/config/crazyflie_xbox.yaml" />
+    <node pkg="joy" type="joy_node" name="crazyflie_joy" output="screen">
+        <param name="dev" value="$(arg device)" />
+        <!-- Deadzone is applied once, by the translator using its YAML. -->
+        <param name="deadzone" value="0.0" />
+        <remap from="joy" to="/joy" />
+    </node>
+    <group ns="cf$(arg id)">
+        <node pkg="crazyflie_server" type="crazyflie_xbox.py" name="xbox" output="screen">
+            <rosparam command="load" file="$(arg config)" />
+        </node>
+    </group>
+</launch>
