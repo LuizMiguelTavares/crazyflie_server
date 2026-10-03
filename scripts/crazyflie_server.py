@@ -5,6 +5,7 @@ import sys
 import signal
 import math
 import threading
+from flight_diagnostics import FlightDiagnostics
 
 import rospy
 from geometry_msgs.msg import Twist, Vector3Stamped, PoseStamped
@@ -84,6 +85,7 @@ class CrazyflieServer:
         # ---- Crazyflie link ----
         cflib.crtp.init_drivers(enable_debug_driver=False)
         self._cf = Crazyflie()
+        self._diagnostics = FlightDiagnostics(self)
 
         # callbacks
         self._cf.connected        .add_callback(self._connected)
@@ -150,6 +152,8 @@ class CrazyflieServer:
             try:
                 self._cf.param.set_value("stabilizer.controller", 1)
                 self._cf.param.set_value("stabilizer.estimator", 2)
+                # Temporary hover test: RAM only; do not call persistent_store.
+                self._cf.param.set_value("posCtlPid.thrustBase", 28000)
                 if self.manual_z_velocity:
                     for name, value in self._manual_flightmode().items():
                         self._cf.param.set_value("flightmode." + name, value)
@@ -366,6 +370,7 @@ class CrazyflieServer:
 
     # ---- logs ----
     def _setup_logs(self):
+        self._diagnostics.start()
         # small helper
         def start_log(logconf, data_cb):
             try:
@@ -641,6 +646,7 @@ class CrazyflieServer:
             self._cf.close_link()
         except Exception:
             pass
+        self._diagnostics.close()
 
 def main():
     rospy.init_node("multi_crazyflie_server")

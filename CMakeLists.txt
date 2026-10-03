@@ -18,10 +18,11 @@ include_directories(
 catkin_install_python(PROGRAMS
   scripts/crazyflie_server.py
   scripts/crazyflie_copilot.py
+  scripts/flight_diagnostics.py
   scripts/controllers.py
   scripts/crazyflie_xbox.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
-install(DIRECTORY launch config
+install(DIRECTORY launch config docs
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
 )

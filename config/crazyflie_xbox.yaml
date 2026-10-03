@@ -20,3 +20,7 @@ command_topic: cmd_vel
 toggle_service: toggle_manual
 land_service: land
 kill_service: kill
+
+# Events are saved by the server in its current session.
+diagnostics_enabled: true
+diagnostics_topic: diagnostics/events

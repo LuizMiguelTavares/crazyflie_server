@@ -2,6 +2,7 @@
 """Translate Joy to the server's manual Twist and flight services."""
 import math
 import threading
+from flight_diagnostics import JoyDiagnostics
 
 import rospy
 from geometry_msgs.msg import Twist
@@ -40,6 +41,7 @@ class CrazyflieXbox:
         self.services = {name: rospy.ServiceProxy(rospy.get_param("~" + name + "_service"), Trigger)
                          for name in ("toggle", "land", "kill")}
         self.publisher = rospy.Publisher(rospy.get_param("~command_topic"), Twist, queue_size=1)
+        self._diagnostics = JoyDiagnostics(self)
         self.subscriber = rospy.Subscriber(rospy.get_param("~joy_topic"), Joy, self.on_joy, queue_size=1)
         self.timer = rospy.Timer(rospy.Duration(1.0 / rate), self.publish)
 

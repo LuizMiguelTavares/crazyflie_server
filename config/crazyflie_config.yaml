@@ -73,3 +73,8 @@ manual_z_velocity: false
 # Initial XYZ velocity comes from the onboard estimate; final velocity is zero.
 # May travel beyond the target and return. No external feedback loop.
 hl_hold_duration: 2.0
+
+# Observational HLC session capture (no feedback or parameter changes).
+diagnostics_enabled: true
+diagnostics_directory: "~/.ros/crazyflie_sessions"
+diagnostics_period_ms: 20
