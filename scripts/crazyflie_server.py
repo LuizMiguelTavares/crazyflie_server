@@ -61,6 +61,22 @@ class CrazyflieServer:
         self._hl_generation = 0
         self._hl_ready = False
         self.hl_state = "IDLE"
+        # A value is applied only for an explicitly enabled Crazyflie ID.
+        overrides = rospy.get_param("~thrust_base_overrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("thrust_base_overrides must be a mapping by Crazyflie ID")
+        override = overrides.get(str(cf_id), {})
+        if not isinstance(override, dict):
+            raise ValueError(f"thrust_base_overrides[{cf_id}] must be a mapping")
+        enabled = override.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"thrust_base_overrides[{cf_id}].enabled must be boolean")
+        self.thrust_base_override = None
+        if enabled:
+            value = override.get("value")
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 65535:
+                raise ValueError(f"thrust_base_overrides[{cf_id}].value must be uint16 > 0")
+            self.thrust_base_override = value
         if self.use_high_level:
             # Onboard PID + EKF for the first Flow Deck test.
             self.stabilizer_controller = 1
@@ -152,8 +168,6 @@ class CrazyflieServer:
             try:
                 self._cf.param.set_value("stabilizer.controller", 1)
                 self._cf.param.set_value("stabilizer.estimator", 2)
-                # Temporary hover test: RAM only; do not call persistent_store.
-                self._cf.param.set_value("posCtlPid.thrustBase", 28000)
                 self._cf.param.set_value("motion.adaptive", 1)
                 self._cf.param.set_value("velCtlPid.vxKp", 20)
                 self._cf.param.set_value("velCtlPid.vyKp", 20)
@@ -162,12 +176,70 @@ class CrazyflieServer:
                         self._cf.param.set_value("flightmode." + name, value)
                 self._cf.high_level_commander.stop()
                 self._cf.commander.send_notify_setpoint_stop()
-                self._hl_ready = True
-                rospy.loginfo(f"[cf{self.cf_id}] HLC IDLE; use {self.ns}/takeoff and {self.ns}/land")
+                if self.thrust_base_override is None:
+                    self._hl_ready = True
+                    rospy.loginfo(f"[cf{self.cf_id}] HLC IDLE; use {self.ns}/takeoff and {self.ns}/land")
+                else:
+                    self._persist_thrust_base_override()
             except Exception as e:
                 rospy.logerr(f"[cf{self.cf_id}] HLC initialization failed: {e}")
         # Existing telemetry only; no logs are used by this flight flow.
         self._setup_logs()
+
+    def _persist_thrust_base_override(self):
+        # Called only when this drone's override is enabled. cflib set_value is
+        # asynchronous, so store only after the requested value is acknowledged.
+        param = "posCtlPid.thrustBase"
+        target = self.thrust_base_override
+        generation = self._hl_generation
+        awaiting_update = True
+
+        def stored_state(name, result):
+            with self._hl_lock:
+                if generation != self._hl_generation:
+                    return
+                if result is None or not result.is_stored or int(result.stored_value) != target:
+                    rospy.logerr(f"[cf{self.cf_id}] {param} persistent readback failed")
+                    return
+                self._hl_ready = True
+                rospy.loginfo(f"[cf{self.cf_id}] {param}={target} persisted; HLC IDLE")
+
+        def stored(name, success):
+            with self._hl_lock:
+                if generation != self._hl_generation:
+                    return
+                if not success:
+                    rospy.logerr(f"[cf{self.cf_id}] {param} persistent store failed")
+                    return
+                try:
+                    self._cf.param.persistent_get_state(param, stored_state)
+                except Exception as e:
+                    rospy.logerr(f"[cf{self.cf_id}] {param} persistent readback failed: {e}")
+
+        def updated(name, value):
+            nonlocal awaiting_update
+            if not awaiting_update:
+                return
+            awaiting_update = False
+            self._cf.param.remove_update_callback("posCtlPid", "thrustBase", updated)
+            with self._hl_lock:
+                if generation != self._hl_generation:
+                    return
+                if int(value) != target:
+                    rospy.logerr(f"[cf{self.cf_id}] {param} readback {value}, expected {target}")
+                    return
+                try:
+                    self._cf.param.persistent_store(param, stored)
+                except Exception as e:
+                    rospy.logerr(f"[cf{self.cf_id}] {param} persistent store failed: {e}")
+
+        self._cf.param.add_update_callback(group="posCtlPid", name="thrustBase", cb=updated)
+        try:
+            self._cf.param.set_value(param, target)
+        except Exception:
+            self._cf.param.remove_update_callback("posCtlPid", "thrustBase", updated)
+            raise
+        rospy.loginfo(f"[cf{self.cf_id}] persisting {param}={target}; takeoff waits for confirmation")
 
     def _hl_cancel_timer(self):
         self._hl_generation += 1

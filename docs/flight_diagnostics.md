@@ -68,14 +68,17 @@ legacy logs also consume bandwidth. The writer uses a bounded non-blocking queue
 it drops records rather than waiting for disk when full. No timeout, braking,
 controller gain, handoff ordering or flight behavior was added.
 
-## Temporary thrustBase / XY experiment
+## Per-Crazyflie thrustBase / XY experiment
 
-HLC initialization sets `posCtlPid.thrustBase=28000` in RAM only, with no
-`persistent_store` request. It remains effective until reboot or another write;
-restarting this server reapplies it. Power cycling restores the firmware/default
-or previously persisted value, not necessarily 36000. The legacy direct-thrust
-path and all handoff code are unchanged. `parameter_update` records the firmware
-reply for thrustBase; the initial `parameters` snapshot may precede that reply.
+`config/crazyflie_config.yaml` lists an optional thrustBase override by Crazyflie
+ID. With `enabled: false`, HLC initialization does not write thrustBase; the
+Crazyflie uses its current firmware/persisted value. For CF7, set `enabled: true`
+for one server run to apply and persist 28000, wait for the server message
+confirming persistent readback, then restore `enabled: false` for subsequent
+runs. If persistence fails, takeoff remains unavailable for that run. Do not
+assume a previous RAM-only 28000 test persisted the value. The diagnostic
+`parameter_update` event records the firmware reply; the initial `parameters`
+snapshot may precede that reply.
 
 Additional blocks in the same session:
 - `xy_state` (20 Hz): x/y/vx/vy and actual mode_x/mode_y.

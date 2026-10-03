@@ -54,6 +54,70 @@ class ServerTests(unittest.TestCase):
         self.s._cf.param.values = {'flightmode': self.s._manual_flightmode()}
         self.s._send_emergency_stop = Mock()
 
+    def test_disabled_thrust_base_override_never_writes_or_stores(self):
+        self.s.thrust_base_override = None
+        self.s._hl_ready = False
+        self.s._setup_logs = Mock()
+        self.s._init_hl('radio://test')
+        self.assertTrue(self.s._hl_ready)
+        written = [call.args[0] for call in self.s._cf.param.set_value.call_args_list]
+        self.assertNotIn('posCtlPid.thrustBase', written)
+        self.s._cf.param.persistent_store.assert_not_called()
+
+    def test_thrust_base_is_stored_only_after_matching_value_and_verified(self):
+        self.s.thrust_base_override = 28000
+        self.s._hl_ready = False
+        self.s._setup_logs = Mock()
+        self.s._init_hl('radio://test')
+        self.assertFalse(self.s._hl_ready)
+        self.assertFalse(self.s._hl_takeoff_srv(None).success)
+        self.s._cf.param.set_value.assert_any_call('posCtlPid.thrustBase', 28000)
+        self.s._cf.param.persistent_store.assert_not_called()
+
+        updated = self.s._cf.param.add_update_callback.call_args.kwargs['cb']
+        updated('posCtlPid.thrustBase', '28000')
+        stored = self.s._cf.param.persistent_store.call_args.args[1]
+        self.assertFalse(self.s._hl_ready)
+        stored('posCtlPid.thrustBase', True)
+        readback = self.s._cf.param.persistent_get_state.call_args.args[1]
+        readback('posCtlPid.thrustBase', NS(is_stored=True, stored_value=28000))
+        self.assertTrue(self.s._hl_ready)
+        self.s._cf.param.persistent_store.assert_called_once()
+        self.s._cf.param.persistent_get_state.assert_called_once()
+
+    def test_thrust_base_mismatch_or_store_failure_keeps_takeoff_blocked(self):
+        self.s.thrust_base_override = 28000
+        self.s._hl_ready = False
+        self.s._persist_thrust_base_override()
+        updated = self.s._cf.param.add_update_callback.call_args.kwargs['cb']
+        updated('posCtlPid.thrustBase', '36000')
+        self.s._cf.param.persistent_store.assert_not_called()
+        self.assertFalse(self.s._hl_ready)
+
+        self.s._cf.reset_mock()
+        self.s._persist_thrust_base_override()
+        updated = self.s._cf.param.add_update_callback.call_args.kwargs['cb']
+        updated('posCtlPid.thrustBase', '28000')
+        stored = self.s._cf.param.persistent_store.call_args.args[1]
+        stored('posCtlPid.thrustBase', False)
+        self.s._cf.param.persistent_get_state.assert_not_called()
+        self.assertFalse(self.s._hl_ready)
+
+    def test_thrust_base_persistent_readback_and_disconnect_guard(self):
+        self.s.thrust_base_override = 28000
+        self.s._hl_ready = False
+        self.s._persist_thrust_base_override()
+        updated = self.s._cf.param.add_update_callback.call_args.kwargs['cb']
+        updated('posCtlPid.thrustBase', '28000')
+        stored = self.s._cf.param.persistent_store.call_args.args[1]
+        stored('posCtlPid.thrustBase', True)
+        readback = self.s._cf.param.persistent_get_state.call_args.args[1]
+        readback('posCtlPid.thrustBase', NS(is_stored=True, stored_value=36000))
+        self.assertFalse(self.s._hl_ready)
+        self.s._hl_generation += 1  # disconnect invalidates late replies
+        readback('posCtlPid.thrustBase', NS(is_stored=True, stored_value=28000))
+        self.assertFalse(self.s._hl_ready)
+
     def test_no_manual_before_activation(self):
         for state in ('IDLE', 'TAKEOFF', 'HOLD', 'LAND'):
             self.s.hl_state = state

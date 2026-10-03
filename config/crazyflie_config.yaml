@@ -6,6 +6,14 @@ use_z_velocity: false # If true, cmd_vel linear.z is z velocity
 
 ids: [7] # Number of the Crazyflies to connect to (1-9)
 
+# HLC-only, explicit per-Crazyflie thrustBase override. Disabled means the
+# server leaves the parameter untouched; persisted firmware value is used.
+# For the CF7 brushed 7x20 mm, enable once to write 28000 to persistent memory,
+# check the server confirmation, then leave disabled on later runs.
+# Add other IDs only when individually calibrated. Brushless: no override.
+thrust_base_overrides:
+  "7": {enabled: false, value: 28000}
+
 vel_LOG: false # Log velocity data
 ang_LOG: false # Log angle data
 thrust_LOG: false # Log thrust data
