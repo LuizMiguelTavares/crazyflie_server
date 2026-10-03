@@ -11,12 +11,12 @@ axes:
   yaw: {index: 0, sign: 1}     # left stick horizontal
   vz: {index: 1, sign: 1}      # left stick vertical
 buttons:
-  manual: 0 # A
+  toggle: 0 # A: HOLD <-> MANUAL
   land: 1   # B
   kill: 2   # X
 joy_topic: /joy
 # Relative names resolve in the cf{id} namespace set by the Xbox launch.
 command_topic: cmd_vel
-manual_service: manual
+toggle_service: toggle_manual
 land_service: land
 kill_service: kill

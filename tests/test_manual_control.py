@@ -49,6 +49,7 @@ class ServerTests(unittest.TestCase):
         self.s.cf_id = 7
         self.s.hl_land_height = 0
         self.s.hl_land_duration = 3
+        self.s.hl_hold_duration = 2
         self.s._cf = Mock()
         self.s._cf.param.values = {'flightmode': self.s._manual_flightmode()}
         self.s._send_emergency_stop = Mock()
@@ -134,26 +135,76 @@ class ServerTests(unittest.TestCase):
         old_callback(None)
         self.assertEqual(self.s.hl_state, 'LAND')
 
+    def test_toggle_repeats_and_handoff_blocks_manual_before_release(self):
+        for _ in range(3):
+            result = self.s._hl_toggle_manual_srv(None)
+            self.assertTrue(result.success)
+            self.assertEqual(result.message, 'MANUAL')
+            self.s._cf.reset_mock()
+            def release():
+                self.assertEqual(self.s.hl_state, 'HOLD')
+                self.s._hl_manual_cb(twist(1, .1))
+            self.s._cf.commander.send_notify_setpoint_stop.side_effect = release
+            result = self.s._hl_toggle_manual_srv(None)
+            self.assertTrue(result.success)
+            self.assertEqual(result.message, 'HOLD')
+            self.s._cf.commander.send_setpoint.assert_not_called()
+            self.s._cf.commander.send_stop_setpoint.assert_not_called()
+            self.s._cf.high_level_commander.stop.assert_not_called()
+            self.s._cf.high_level_commander.go_to.assert_called_once_with(
+                0, 0, 0, 0, 2, relative=True, linear=False)
+            calls = self.s._cf.mock_calls
+            self.assertEqual(calls[0][0], 'commander.send_notify_setpoint_stop')
+            self.assertEqual(calls[1][0], 'high_level_commander.go_to')
+            self.s._cf.reset_mock()
+
+    def test_toggle_ignored_outside_flight_modes(self):
+        for state in ('IDLE', 'TAKEOFF', 'LAND', 'KILLED'):
+            self.s.hl_state = state
+            self.assertFalse(self.s._hl_toggle_manual_srv(None).success)
+        self.s.hl_state = 'MANUAL'
+        self.s.killed = True
+        self.assertFalse(self.s._hl_toggle_manual_srv(None).success)
+        self.s._cf.commander.send_setpoint.assert_not_called()
+        self.s._cf.high_level_commander.go_to.assert_not_called()
+
+    def test_land_and_kill_preempt_hlc_settling(self):
+        self.s.hl_state = 'MANUAL'
+        self.s._hl_toggle_manual_srv(None)
+        self.assertTrue(self.s._hl_land_srv(None).success)
+        self.assertFalse(self.s._hl_toggle_manual_srv(None).success)
+        self.s.kill()
+        self.assertFalse(self.s._hl_toggle_manual_srv(None).success)
+        self.s._cf.high_level_commander.go_to.assert_called_once()
+
+    def test_handoff_error_keeps_manual_blocked(self):
+        self.s.hl_state = 'MANUAL'
+        self.s._cf.high_level_commander.go_to.side_effect = RuntimeError('link error')
+        self.assertFalse(self.s._hl_toggle_manual_srv(None).success)
+        self.s._hl_manual_cb(twist(1))
+        self.s._cf.commander.send_setpoint.assert_not_called()
+
 
 class XboxTests(unittest.TestCase):
     def setUp(self):
         self.x = Xbox.__new__(Xbox)
         self.x.lock = threading.RLock()
         self.x.manual = False
+        self.x.toggle_pending = False
         self.x.generation = 0
         self.x.previous_buttons = set()
         self.x.command = twist()
         self.x.deadzone = .1
         self.x.axes = {n: {'index': i, 'sign': 1} for i, n in enumerate(('roll', 'pitch', 'yaw', 'vz'))}
-        self.x.buttons = {'manual': 0, 'land': 1, 'kill': 2}
+        self.x.buttons = {'toggle': 0, 'land': 1, 'kill': 2}
         self.x.limits = dict(roll=math.radians(10), pitch=math.radians(10), yaw=math.radians(30), vz=1)
         self.x.publisher = Mock()
-        self.x.services = {n: Mock(return_value=response(True, 'ok')) for n in self.x.buttons}
+        self.x.services = {n: Mock(return_value=response(True, 'MANUAL')) for n in self.x.buttons}
 
     def test_no_publish_until_successful_manual(self):
         self.x.publish(None)
         self.x.publisher.publish.assert_not_called()
-        self.x.request('manual', 0)
+        self.x.request('toggle', 0)
         self.x.publish(None)
         self.x.publisher.publish.assert_called_once()
 
@@ -161,9 +212,9 @@ class XboxTests(unittest.TestCase):
         def late_reply():
             self.x.generation += 1  # B/X arrived while the A service was running
             self.x.manual = False
-            return response(True, 'ok')
-        self.x.services['manual'].side_effect = late_reply
-        self.x.request('manual', 0)
+            return response(True, 'MANUAL')
+        self.x.services['toggle'].side_effect = late_reply
+        self.x.request('toggle', 0)
         self.assertFalse(self.x.manual)
 
     def test_edges_priority_deadzone_and_limits(self):
@@ -176,7 +227,7 @@ class XboxTests(unittest.TestCase):
             msg = NS(axes=[.05, 1, -1, 1], buttons=[1, 0, 0])
             self.x.on_joy(msg)
             self.x.on_joy(msg)
-            self.x.services['manual'].assert_called_once()
+            self.x.services['toggle'].assert_called_once()
             self.assertEqual(self.x.command.angular.x, 0)
             self.assertAlmostEqual(self.x.command.angular.y, math.radians(10))
             self.assertAlmostEqual(self.x.command.angular.z, -math.radians(30))
@@ -186,6 +237,36 @@ class XboxTests(unittest.TestCase):
             self.x.services['kill'].assert_called_once()
             self.x.services['land'].assert_not_called()
             self.assertFalse(self.x.manual)
+        finally:
+            XBOX_ENV['threading'] = original
+
+    def test_hold_reply_stops_publication(self):
+        self.x.services['toggle'].return_value = response(True, 'HOLD')
+        self.x.manual = True
+        self.x.request('toggle', 0)
+        self.x.publish(None)
+        self.assertFalse(self.x.manual)
+        self.x.publisher.publish.assert_not_called()
+
+    def test_pending_toggle_does_not_block_land_or_allow_duplicate_a(self):
+        fake_thread = Mock()
+        fake_thread.Thread.return_value.start = Mock()  # hold requests pending
+        original = XBOX_ENV['threading']
+        XBOX_ENV['threading'] = fake_thread
+        try:
+            self.x.manual = True
+            self.x.on_joy(NS(axes=[0]*4, buttons=[1, 0, 0]))
+            self.assertFalse(self.x.manual)
+            self.assertTrue(self.x.toggle_pending)
+            self.x.on_joy(NS(axes=[0]*4, buttons=[0, 0, 0]))
+            self.x.on_joy(NS(axes=[0]*4, buttons=[1, 0, 0]))
+            self.assertEqual(fake_thread.Thread.call_count, 1)
+            self.x.on_joy(NS(axes=[0]*4, buttons=[1, 1, 0]))
+            self.assertEqual(fake_thread.Thread.call_count, 2)
+            self.assertEqual(fake_thread.Thread.call_args.kwargs['args'][0], 'land')
+            self.x.request('toggle', 1)  # stale A worker after B
+            self.x.services['toggle'].assert_not_called()
+            self.assertFalse(self.x.toggle_pending)
         finally:
             XBOX_ENV['threading'] = original
 

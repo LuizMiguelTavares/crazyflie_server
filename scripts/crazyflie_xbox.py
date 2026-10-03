@@ -13,6 +13,7 @@ class CrazyflieXbox:
     def __init__(self):
         self.lock = threading.RLock()
         self.manual = False
+        self.toggle_pending = False
         self.generation = 0
         self.previous_buttons = set()
         self.command = Twist()
@@ -34,10 +35,10 @@ class CrazyflieXbox:
             axis = self.axes[name]
             if int(axis["index"]) < 0 or float(axis["sign"]) not in (-1, 1):
                 raise ValueError("Axis index must be nonnegative and sign must be -1 or 1")
-        if any(int(self.buttons[k]) < 0 for k in ("manual", "land", "kill")):
+        if any(int(self.buttons[k]) < 0 for k in ("toggle", "land", "kill")):
             raise ValueError("Button indices must be nonnegative")
         self.services = {name: rospy.ServiceProxy(rospy.get_param("~" + name + "_service"), Trigger)
-                         for name in ("manual", "land", "kill")}
+                         for name in ("toggle", "land", "kill")}
         self.publisher = rospy.Publisher(rospy.get_param("~command_topic"), Twist, queue_size=1)
         self.subscriber = rospy.Subscriber(rospy.get_param("~joy_topic"), Joy, self.on_joy, queue_size=1)
         self.timer = rospy.Timer(rospy.Duration(1.0 / rate), self.publish)
@@ -61,7 +62,7 @@ class CrazyflieXbox:
             edges = pressed - self.previous_buttons
             self.previous_buttons = pressed
             # Priority applies even when multiple buttons rise in one Joy packet.
-            action = next((name for name in ("kill", "land", "manual")
+            action = next((name for name in ("kill", "land", "toggle")
                            if int(self.buttons[name]) in edges), None)
             try:
                 command = Twist()
@@ -73,9 +74,13 @@ class CrazyflieXbox:
             except ValueError as exc:
                 self.command = Twist()
                 rospy.logwarn_throttle(1.0, str(exc))
-                if action == "manual":
+                if action == "toggle":
                     action = None
+            if action == "toggle" and self.toggle_pending:
+                action = None
             if action:
+                if action == "toggle":
+                    self.toggle_pending = True
                 self.generation += 1
                 generation = self.generation
                 self.manual = False
@@ -83,18 +88,22 @@ class CrazyflieXbox:
                 threading.Thread(target=self.request, args=(action, generation), daemon=True).start()
 
     def request(self, action, generation):
-        with self.lock:
-            if action == "manual" and generation != self.generation:
-                return
         try:
+            with self.lock:
+                if action == "toggle" and generation != self.generation:
+                    return
             result = self.services[action]()
             with self.lock:
-                if generation == self.generation and action == "manual":
-                    self.manual = result.success
+                if generation == self.generation and action == "toggle":
+                    self.manual = result.success and result.message == "MANUAL"
             if not result.success:
                 rospy.logwarn("%s rejected: %s", action, result.message)
         except rospy.ServiceException as exc:
             rospy.logerr("%s service failed: %s", action, exc)
+        finally:
+            if action == "toggle":
+                with self.lock:
+                    self.toggle_pending = False
 
     def publish(self, _):
         with self.lock:

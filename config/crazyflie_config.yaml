@@ -68,3 +68,8 @@ hl_land_duration: 3.0
 # Opt in with manual_z_velocity:=true; cmd_vel angular fields remain rad/rad/s,
 # linear.z is m/s, clamped to [-1, 1]. The legacy thrust path is unchanged.
 manual_z_velocity: false
+
+# MANUAL -> HLC: smooth relative go_to returning to the handoff position.
+# Initial XYZ velocity comes from the onboard estimate; final velocity is zero.
+# May travel beyond the target and return. No external feedback loop.
+hl_hold_duration: 2.0

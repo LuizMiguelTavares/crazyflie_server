@@ -68,11 +68,12 @@ class CrazyflieServer:
             self.hl_takeoff_duration = float(rospy.get_param("~hl_takeoff_duration", 3.0))
             self.hl_land_height = float(rospy.get_param("~hl_land_height", 0.0))
             self.hl_land_duration = float(rospy.get_param("~hl_land_duration", 3.0))
+            self.hl_hold_duration = float(rospy.get_param("~hl_hold_duration", 2.0))
             values = (self.hl_takeoff_height, self.hl_takeoff_duration,
-                      self.hl_land_height, self.hl_land_duration)
+                      self.hl_land_height, self.hl_land_duration, self.hl_hold_duration)
             if (not all(math.isfinite(v) for v in values)
                     or not 0 <= self.hl_land_height < self.hl_takeoff_height
-                    or min(self.hl_takeoff_duration, self.hl_land_duration) <= 0):
+                    or min(self.hl_takeoff_duration, self.hl_land_duration, self.hl_hold_duration) <= 0):
                 raise ValueError("Invalid HLC heights or durations")
         default_command_topic       = "_server_cmd_vel" if self.use_z_velocity and not self.use_high_level else "cmd_vel"
         self.command_topic          = rospy.get_param("~command_topic", default_command_topic)
@@ -103,6 +104,8 @@ class CrazyflieServer:
             self.land_srv = rospy.Service(topic("land"), Trigger, self._hl_land_srv)
             if self.manual_z_velocity:
                 self.manual_srv = rospy.Service(topic("manual"), Trigger, self._hl_manual_srv)
+                self.toggle_manual_srv = rospy.Service(
+                    topic("toggle_manual"), Trigger, self._hl_toggle_manual_srv)
                 rospy.Subscriber(topic(self.command_topic), Twist, self._hl_manual_cb, queue_size=1)
         else:
             rospy.Subscriber(topic(self.command_topic), Twist, self._twist_cb)
@@ -252,6 +255,35 @@ class CrazyflieServer:
             # is needed in althold; 32767 requests exactly zero vertical velocity.
             self._cf.commander.send_setpoint(0, 0, 0, 32767)
             return TriggerResponse(True, "MANUAL: attitude and onboard vertical velocity")
+
+    def _hl_toggle_manual_srv(self, _):
+        # The server is the authority on the current mode, including transitions
+        # requested by other clients. Successful replies are exactly MANUAL/HOLD.
+        with self._hl_lock:
+            if (not self.manual_z_velocity or not self._hl_ready or self.killed
+                    or self.hl_state not in ("HOLD", "MANUAL")):
+                return TriggerResponse(False, "Toggle requires HOLD or MANUAL")
+            if self.hl_state == "HOLD":
+                result = self._hl_manual_srv(None)
+                return TriggerResponse(result.success, "MANUAL" if result.success else result.message)
+
+            self.hl_state = "HOLD"
+            self._hl_cancel_timer()
+            try:
+                # commanderRelaxPriority tells HLC the estimated position,
+                # velocity and yaw. A relative, non-linear go_to starts from
+                # these values and ends at this position with zero velocity.
+                # It may move past the target and return while decelerating.
+                self._cf.commander.send_notify_setpoint_stop()
+                self._cf.high_level_commander.go_to(
+                    0, 0, 0, 0, self.hl_hold_duration, relative=True, linear=False)
+                # HLC maintains the endpoint automatically; no timer/setpoint
+                # stream is needed. HOLD denotes onboard position control,
+                # including the initial settling trajectory.
+            except Exception as exc:
+                return TriggerResponse(False, f"HLC hold handoff failed: {exc}")
+            rospy.loginfo(f"[cf{self.cf_id}] HLC HOLD (settling over {self.hl_hold_duration:.2f} s)")
+            return TriggerResponse(True, "HOLD")
 
     def _hl_manual_cb(self, msg):
         generation = self._hl_generation
