@@ -154,6 +154,7 @@ class CrazyflieServer:
                 self._cf.param.set_value("stabilizer.estimator", 2)
                 # Temporary hover test: RAM only; do not call persistent_store.
                 self._cf.param.set_value("posCtlPid.thrustBase", 28000)
+                self._cf.param.set_value("motion.adaptive", 1)
                 if self.manual_z_velocity:
                     for name, value in self._manual_flightmode().items():
                         self._cf.param.set_value("flightmode." + name, value)
