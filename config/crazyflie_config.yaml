@@ -82,6 +82,10 @@ manual_z_velocity: false
 # May travel beyond the target and return. No external feedback loop.
 hl_hold_duration: 2.0
 
+# Only for HLC MANUAL: lost cmd_vel first returns to onboard HOLD, then LAND.
+manual_cmd_timeout: 0.5
+failsafe_land_timeout: 10.0
+
 # Observational HLC session capture (no feedback or parameter changes).
 diagnostics_enabled: true
 diagnostics_directory: "~/.ros/crazyflie_sessions"

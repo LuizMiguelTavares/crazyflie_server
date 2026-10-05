@@ -61,6 +61,10 @@ class CrazyflieServer:
         self._hl_generation = 0
         self._hl_ready = False
         self.hl_state = "IDLE"
+        self._failsafe_hold = False
+        self._last_manual_cmd_at = None
+        self._failsafe_started_at = None
+        self._hl_watchdog_timer = None
         # A value is applied only for an explicitly enabled Crazyflie ID.
         overrides = rospy.get_param("~thrust_base_overrides", {})
         if not isinstance(overrides, dict):
@@ -86,6 +90,12 @@ class CrazyflieServer:
             self.hl_land_height = float(rospy.get_param("~hl_land_height", 0.0))
             self.hl_land_duration = float(rospy.get_param("~hl_land_duration", 3.0))
             self.hl_hold_duration = float(rospy.get_param("~hl_hold_duration", 2.0))
+            if self.manual_z_velocity:
+                self.manual_cmd_timeout = float(rospy.get_param("~manual_cmd_timeout", 0.5))
+                self.failsafe_land_timeout = float(rospy.get_param("~failsafe_land_timeout", 5.0))
+                if (not math.isfinite(self.manual_cmd_timeout) or self.manual_cmd_timeout <= 0
+                        or not math.isfinite(self.failsafe_land_timeout) or self.failsafe_land_timeout <= 0):
+                    raise ValueError("Invalid manual cmd_vel failsafe timeouts")
             values = (self.hl_takeoff_height, self.hl_takeoff_duration,
                       self.hl_land_height, self.hl_land_duration, self.hl_hold_duration)
             if (not all(math.isfinite(v) for v in values)
@@ -152,6 +162,8 @@ class CrazyflieServer:
         # flags to print “log started” once
         self._flags = {}
         self._cf.open_link(uri)
+        if self.use_high_level and self.manual_z_velocity:
+            self._hl_watchdog_timer = rospy.Timer(rospy.Duration(0.1), self._hl_watchdog_cb)
         # Unlock startup thrust protection only for the legacy command flow.
         if not self.use_high_level:
             self._cf.commander.send_setpoint(0, 0, 0, 0)
@@ -330,6 +342,9 @@ class CrazyflieServer:
                 return TriggerResponse(True, "MANUAL already active")
             self._hl_cancel_timer()
             self.hl_state = "MANUAL"
+            self._failsafe_hold = False
+            self._failsafe_started_at = None
+            self._last_manual_cmd_at = time.monotonic()
             # First legacy packet takes priority over HLC. No zero-thrust unlock
             # is needed in althold; 32767 requests exactly zero vertical velocity.
             self._cf.commander.send_setpoint(0, 0, 0, 32767)
@@ -347,6 +362,7 @@ class CrazyflieServer:
                 return TriggerResponse(result.success, "MANUAL" if result.success else result.message)
 
             self.hl_state = "HOLD"
+            self._failsafe_hold = False
             self._hl_cancel_timer()
             try:
                 # commanderRelaxPriority tells HLC the estimated position,
@@ -368,12 +384,25 @@ class CrazyflieServer:
         generation = self._hl_generation
         with self._hl_lock:
             if (generation != self._hl_generation or not self._hl_ready
-                    or self.killed or self.hl_state != "MANUAL"):
+                    or self.killed or (self.hl_state != "MANUAL"
+                                       and not (self.hl_state == "HOLD" and self._failsafe_hold))):
                 return
             values = (msg.angular.x, msg.angular.y, msg.angular.z, msg.linear.z)
             if not all(math.isfinite(v) for v in values):
                 rospy.logwarn_throttle(1.0, "Ignoring non-finite manual command")
                 return
+            if self._failsafe_hold:
+                # A packet received at or after the LAND deadline cannot recover MANUAL.
+                if time.monotonic() - self._failsafe_started_at >= self.failsafe_land_timeout:
+                    self._hl_watchdog_cb(None)
+                    return
+                result = self._hl_manual_srv(None)
+                if not result.success:
+                    rospy.logwarn_throttle(1.0, f"[cf{self.cf_id}] failsafe recovery failed: {result.message}")
+                    return
+                rospy.logwarn(f"[cf{self.cf_id}] cmd_vel restored; MANUAL control recovered")
+                self._diagnostics.emit("failsafe", action="recovered", state=self.hl_state)
+            self._last_manual_cmd_at = time.monotonic()
             vz = max(-1.0, min(1.0, msg.linear.z))
             # Firmware 2026.08 crtp_commander_rpyt.c:
             # velocity.z = (rawThrust - 32767) / 32767 (raw uint16).
@@ -383,6 +412,30 @@ class CrazyflieServer:
                 msg.angular.x * 57.2958, msg.angular.y * 57.2958,
                 -msg.angular.z * 57.2958, vertical)
 
+    def _hl_watchdog_cb(self, _):
+        with self._hl_lock:
+            if not self._hl_ready or self.killed:
+                return
+            now = time.monotonic()
+            if self.hl_state == "MANUAL" and self._last_manual_cmd_at is not None:
+                if now - self._last_manual_cmd_at >= self.manual_cmd_timeout:
+                    result = self._hl_toggle_manual_srv(None)
+                    if self.hl_state == "HOLD":
+                        self._failsafe_hold = True
+                        self._failsafe_started_at = time.monotonic()
+                        if result.success:
+                            rospy.logwarn(f"[cf{self.cf_id}] FAILSAFE HOLD: cmd_vel timeout")
+                        else:
+                            rospy.logerr(f"[cf{self.cf_id}] FAILSAFE HOLD handoff failed: {result.message}")
+                        self._diagnostics.emit("failsafe", action="hold", reason="cmd_vel_timeout",
+                                               handoff_success=result.success, state=self.hl_state)
+            elif self.hl_state == "HOLD" and self._failsafe_hold:
+                if now - self._failsafe_started_at >= self.failsafe_land_timeout:
+                    rospy.logerr(f"[cf{self.cf_id}] SAFETY LAND: prolonged cmd_vel loss")
+                    self._diagnostics.emit("failsafe", action="land", reason="cmd_vel_timeout",
+                                           state=self.hl_state)
+                    self._hl_land_srv(None)
+
     def _hl_land_srv(self, _):
         with self._hl_lock:
             if not self._hl_ready or self.killed or self.hl_state not in ("HOLD", "MANUAL"):
@@ -390,6 +443,7 @@ class CrazyflieServer:
             # Block all manual traffic before releasing authority, including
             # callbacks already waiting on this lock. Failed land stays blocked.
             self.hl_state = "LAND"
+            self._failsafe_hold = False
             self._hl_cancel_timer()
             try:
                 self._cf.commander.send_notify_setpoint_stop()
@@ -688,6 +742,7 @@ class CrazyflieServer:
         with self._hl_lock:
             if self.use_high_level:
                 self._hl_cancel_timer()
+                self._failsafe_hold = False
             self.killed = True
             self.armed = False
             rospy.logerr(f"[cf{self.cf_id}] KILL triggered by {reason}")
@@ -716,6 +771,8 @@ class CrazyflieServer:
             with self._hl_lock:
                 self._hl_ready = False
                 self._hl_cancel_timer()
+                if self._hl_watchdog_timer is not None:
+                    self._hl_watchdog_timer.shutdown()
         try:
             self._send_emergency_stop(repeats=2)
             self._cf.close_link()

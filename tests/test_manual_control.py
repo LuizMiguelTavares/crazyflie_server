@@ -3,6 +3,7 @@ import ast
 import math
 from pathlib import Path
 import threading
+import time
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -22,7 +23,7 @@ def load_class(filename, name, extra=None):
     # Exercise the actual class bodies without requiring ROS or a radio driver.
     tree = ast.parse((ROOT / 'scripts' / filename).read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
-    env = dict(math=math, threading=threading, Twist=twist,
+    env = dict(math=math, threading=threading, time=time, Twist=twist,
                TriggerResponse=response, SetBoolResponse=response, rospy=Mock())
     env.update(extra or {})
     exec(compile(ast.Module(body=[cls], type_ignores=[]), filename, 'exec'), env)
@@ -53,6 +54,17 @@ class ServerTests(unittest.TestCase):
         self.s._cf = Mock()
         self.s._cf.param.values = {'flightmode': self.s._manual_flightmode()}
         self.s._send_emergency_stop = Mock()
+        self.s._diagnostics = Mock()
+        self.s._failsafe_hold = False
+        self.s._last_manual_cmd_at = None
+        self.s._failsafe_started_at = None
+        self.s.manual_cmd_timeout = .5
+        self.s.failsafe_land_timeout = 5.0
+        self.clock = NS(now=0.0)
+        SERVER_ENV['time'] = NS(monotonic=lambda: self.clock.now)
+
+    def tearDown(self):
+        SERVER_ENV['time'] = time
 
     def test_disabled_thrust_base_override_never_writes_or_stores(self):
         self.s.thrust_base_override = None
@@ -117,6 +129,107 @@ class ServerTests(unittest.TestCase):
         self.s._hl_generation += 1  # disconnect invalidates late replies
         readback('posCtlPid.thrustBase', NS(is_stored=True, stored_value=28000))
         self.assertFalse(self.s._hl_ready)
+
+    def test_watchdog_accepts_zero_and_ignores_invalid_command(self):
+        self.assertTrue(self.s._hl_manual_srv(None).success)
+        self.clock.now = .4
+        self.s._hl_manual_cb(twist(0))
+        self.clock.now = .8
+        self.s._hl_watchdog_cb(None)
+        self.assertEqual(self.s.hl_state, 'MANUAL')
+        self.s._hl_manual_cb(twist(float('nan')))
+        self.clock.now = .91
+        self.s._hl_watchdog_cb(None)
+        self.assertEqual(self.s.hl_state, 'HOLD')
+        self.assertTrue(self.s._failsafe_hold)
+        self.s._cf.high_level_commander.go_to.assert_called_once()
+        self.s._diagnostics.emit.assert_any_call('failsafe', action='hold',
+                                                reason='cmd_vel_timeout', handoff_success=True, state='HOLD')
+
+    def test_failsafe_recovers_using_existing_manual_handoff(self):
+        self.s._hl_manual_srv(None)
+        self.clock.now = .5
+        self.s._hl_watchdog_cb(None)
+        self.assertTrue(self.s._failsafe_hold)
+        self.s._cf.commander.send_setpoint.reset_mock()
+        self.clock.now = 1.0
+        self.s._hl_manual_cb(twist(.3))
+        self.assertEqual(self.s.hl_state, 'MANUAL')
+        self.assertFalse(self.s._failsafe_hold)
+        self.assertIsNone(self.s._failsafe_started_at)
+        self.assertEqual(self.s._cf.commander.send_setpoint.call_count, 2)
+        self.s._cf.commander.send_setpoint.assert_any_call(0, 0, 0, 32767)
+        self.s._diagnostics.emit.assert_any_call('failsafe', action='recovered', state='MANUAL')
+        self.clock.now = 5.6
+        self.s._hl_watchdog_cb(None)
+        self.assertEqual(self.s.hl_state, 'HOLD')  # a new cmd_vel timeout, not old LAND
+
+    def test_failsafe_lands_and_blocks_late_commands(self):
+        self.s._hl_manual_srv(None)
+        self.clock.now = .5
+        self.s._hl_watchdog_cb(None)
+        self.s._cf.commander.send_setpoint.reset_mock()
+        self.clock.now = 5.5
+        self.s._hl_watchdog_cb(None)
+        self.assertEqual(self.s.hl_state, 'LAND')
+        self.assertFalse(self.s._failsafe_hold)
+        self.s._cf.high_level_commander.land.assert_called_once()
+        self.s._hl_manual_cb(twist(1))
+        self.s._cf.commander.send_setpoint.assert_not_called()
+        self.s._diagnostics.emit.assert_any_call('failsafe', action='land',
+                                                reason='cmd_vel_timeout', state='HOLD')
+
+    def test_cmd_at_land_deadline_cannot_recover_manual(self):
+        self.s._hl_manual_srv(None)
+        self.clock.now = .5
+        self.s._hl_watchdog_cb(None)
+        self.s._cf.commander.send_setpoint.reset_mock()
+        self.clock.now = 5.5
+        self.s._hl_manual_cb(twist(1))
+        self.assertEqual(self.s.hl_state, 'LAND')
+        self.s._cf.commander.send_setpoint.assert_not_called()
+        self.s._cf.high_level_commander.land.assert_called_once()
+
+    def test_failed_hold_handoff_still_starts_land_countdown(self):
+        self.s._hl_manual_srv(None)
+        self.s._cf.high_level_commander.go_to.side_effect = RuntimeError('link error')
+        self.clock.now = .5
+        self.s._hl_watchdog_cb(None)
+        self.assertEqual(self.s.hl_state, 'HOLD')
+        self.assertTrue(self.s._failsafe_hold)
+        self.s._diagnostics.emit.assert_any_call('failsafe', action='hold',
+                                                reason='cmd_vel_timeout', handoff_success=False, state='HOLD')
+        self.clock.now = 5.5
+        self.s._hl_watchdog_cb(None)
+        self.s._cf.high_level_commander.land.assert_called_once()
+
+    def test_manual_hold_does_not_recover_or_land_automatically(self):
+        self.s._hl_manual_srv(None)
+        self.assertTrue(self.s._hl_toggle_manual_srv(None).success)
+        self.clock.now = 10.0
+        self.s._hl_manual_cb(twist(1))
+        self.s._hl_watchdog_cb(None)
+        self.assertEqual(self.s.hl_state, 'HOLD')
+        self.assertFalse(self.s._failsafe_hold)
+        self.s._cf.high_level_commander.land.assert_not_called()
+
+    def test_explicit_land_and_kill_preempt_failsafe(self):
+        self.s._hl_manual_srv(None)
+        self.clock.now = .5
+        self.s._hl_watchdog_cb(None)
+        self.assertTrue(self.s._hl_land_srv(None).success)
+        self.clock.now = 10.0
+        self.s._hl_watchdog_cb(None)
+        self.s._hl_manual_cb(twist(1))
+        self.s._cf.high_level_commander.land.assert_called_once()
+        self.s._cf.commander.send_setpoint.assert_called_once_with(0, 0, 0, 32767)
+
+        self.s.hl_state = 'HOLD'
+        self.s._failsafe_hold = True
+        self.s.kill()
+        self.s._hl_watchdog_cb(None)
+        self.s._hl_manual_cb(twist(1))
+        self.s._cf.high_level_commander.land.assert_called_once()
 
     def test_no_manual_before_activation(self):
         for state in ('IDLE', 'TAKEOFF', 'HOLD', 'LAND'):
